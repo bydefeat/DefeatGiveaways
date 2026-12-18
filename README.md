@@ -1,3 +1,7 @@
+<p align="center">
+  <img src=".github/icon.svg" alt="DefeatGiveaways" width="128" height="128">
+</p>
+
 <h1 align="center">@bydefeat/defeat.giveaways</h1>
 
 <p align="center">
@@ -5,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/@bydefeat/defeat.giveaways"><img alt="npm version" src="https://img.shields.io/npm/v/%40bydefeat%2Fdefeat.giveaways?style=for-the-badge&labelColor=18181b&color=ff1f7a&logo=npm&label=npm"></a>
+  <a href="https://www.npmjs.com/package/@bydefeat/defeat.giveaways"><img alt="npm version" src="https://img.shields.io/npm/v/%40bydefeat%2Fdefeat.giveaways?style=for-the-badge&labelColor=18181b&color=d814b8&logo=npm&label=npm"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/bydefeat/DefeatGiveaways?style=for-the-badge&labelColor=18181b&color=71717a"></a>
   <a href="https://discord.defeat.vn"><img alt="Discord" src="https://img.shields.io/badge/Discord-Join%20us-5865F2?style=for-the-badge&labelColor=18181b&logo=discord&logoColor=white"></a>
 </p>
