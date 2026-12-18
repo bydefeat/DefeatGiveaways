@@ -36,6 +36,7 @@ export interface Giveaway {
   endsAt: number
   entries: string[]
   picked: string[]
+  past: string[]
   ended: boolean
 }
 
@@ -277,26 +278,29 @@ export class Giveaways {
         g.ended = true
         g.endsAt = Math.min(g.endsAt, Date.now())
         g.picked = draw(g.entries, g.winners)
+        g.past = [...g.picked]
         await this.write(g)
         return g
       })
-      if (g) await this.publish(g, "giveawayEnd")
+      if (g) await this.publish(g, "giveawayEnd", g.picked)
       return g
     })
   }
 
   reroll(guild: string, id: string, n: number | undefined, fn: string): Promise<Giveaway> {
     return withTenant({ guild }, async () => {
-      const g = await this.locked(key(guild, id), async () => {
+      const { g, fresh } = await this.locked(key(guild, id), async () => {
         const g = await this.need(guild, id, fn)
         if (!g.ended) throw new DefeatError(`${fn}: giveaway ${id} has not ended yet, use $endGiveaway`)
-        const picked = draw(g.entries, n === undefined ? g.winners : count(n, fn), g.picked)
-        if (!picked.length) throw new DefeatError(`${fn}: nobody else entered giveaway ${id}`)
-        g.picked = picked
+        const replace = n === undefined ? g.picked.length : Math.min(count(n, fn), g.picked.length)
+        const fresh = draw(g.entries, n === undefined ? g.winners : Math.min(count(n, fn), g.winners), g.past)
+        if (!fresh.length) throw new DefeatError(`${fn}: nobody else entered giveaway ${id}`)
+        g.picked = [...g.picked.slice(0, g.picked.length - replace), ...fresh]
+        g.past = [...g.past, ...fresh]
         await this.write(g)
-        return g
+        return { g, fresh }
       })
-      await this.publish(g, "giveawayReroll")
+      await this.publish(g, "giveawayReroll", fresh)
       return g
     })
   }
@@ -317,14 +321,14 @@ export class Giveaways {
     })
   }
 
-  private async publish(g: Giveaway, type: "giveawayEnd" | "giveawayReroll"): Promise<void> {
+  private async publish(g: Giveaway, type: "giveawayEnd" | "giveawayReroll", fresh: string[]): Promise<void> {
     const client = this.ready()
     await client.rest
       .request("PATCH", `/channels/${g.channel}/messages/${g.id}`, render(g))
       .catch((e) => client.report(e))
     if (this.options.announce !== false) {
-      const winners = g.picked.map(mention).join(", ")
-      const content = !g.picked.length
+      const winners = fresh.map(mention).join(", ")
+      const content = !fresh.length
         ? `No valid entries for **${g.prize}**, so there is no winner.`
         : type === "giveawayReroll"
           ? `🎉 New draw: congratulations ${winners}! You won **${g.prize}**.`
@@ -332,12 +336,12 @@ export class Giveaways {
       await client.rest
         .request("POST", `/channels/${g.channel}/messages`, {
           content,
-          allowed_mentions: { parse: [], users: g.picked },
+          allowed_mentions: { parse: [], users: fresh },
           message_reference: { message_id: g.id, fail_if_not_exists: false },
         })
         .catch((e) => client.report(e))
     }
-    client.emit(type, { event: view(g), channel: g.channel })
+    client.emit(type, { event: { ...view(g), new_winners: fresh }, channel: g.channel })
   }
 
   private async click(i: Click): Promise<void> {
@@ -348,31 +352,41 @@ export class Giveaways {
     const client = this.ready()
     if (!guild || !id || !user || !client.allowed(user, guild)) return
     await withTenant({ guild }, async () => {
-      const callback = (body: unknown) => client.rest.request("POST", `/interactions/${i.id}/${i.token}/callback`, body)
-      const reply = (content: string) =>
-        callback({ type: 4, data: { content, flags: 64, allowed_mentions: { parse: [] } } })
-      const result = await this.locked(key(guild, id), async () => {
-        const g = await this.read(guild, id)
-        if (!g || g.ended) return "This giveaway has ended."
-        const at = g.entries.indexOf(user)
-        if (at >= 0) g.entries.splice(at, 1)
-        else if (g.role && !(i.member?.roles ?? []).includes(g.role)) return `You need the <@&${g.role}> role to enter.`
-        else if (g.age && Date.now() - createdAt(user) < g.age)
-          return `Your account must be older than ${g.ageText} to enter.`
-        else g.entries.push(user)
-        await this.write(g)
-        return { g, text: at >= 0 ? "You left the giveaway." : `You entered the giveaway for **${g.prize}**.` }
-      })
+      const hook = `/webhooks/${i.application_id}/${i.token}`
+      const original = (body: unknown) => client.rest.request("PATCH", `${hook}/messages/@original`, body)
+      const followup = (content: string) =>
+        client.rest.request("POST", hook, { content, flags: 64, allowed_mentions: { parse: [] } })
+      await client.rest.request("POST", `/interactions/${i.id}/${i.token}/callback`, { type: 6 })
+      let result: string | { text: string }
+      try {
+        result = await this.locked(key(guild, id), async () => {
+          const g = await this.read(guild, id)
+          if (!g || g.ended) return "This giveaway has ended."
+          const at = g.entries.indexOf(user)
+          if (at >= 0) g.entries.splice(at, 1)
+          else if (g.role && !(i.member?.roles ?? []).includes(g.role))
+            return `You need the <@&${g.role}> role to enter.`
+          else if (g.age && Date.now() - createdAt(user) < g.age)
+            return `Your account must be older than ${g.ageText} to enter.`
+          else g.entries.push(user)
+          await this.write(g)
+          return { text: at >= 0 ? "You left the giveaway." : `You entered the giveaway for **${g.prize}**.` }
+        })
+      } catch (e) {
+        await followup("Something went wrong, try again.").catch(() => {})
+        throw e
+      }
       if (typeof result === "string") {
-        await reply(result)
+        await followup(result)
         return
       }
-      await callback({ type: 7, data: { components: [button(result.g, false)] } })
-      await client.rest.request("POST", `/webhooks/${i.application_id}/${i.token}`, {
-        content: result.text,
-        flags: 64,
-        allowed_mentions: { parse: [] },
-      })
+      const open = await this.read(guild, id)
+      if (open && !open.ended) {
+        await original({ components: [button(open, false)] })
+        const now = await this.read(guild, id)
+        if (!now || now.ended) await original(render(now ?? open, !now))
+      }
+      await followup(result.text)
     })
   }
 }
@@ -403,6 +417,7 @@ const functions = (giveaways: Giveaways) => {
           endsAt: now + ms,
           entries: [],
           picked: [],
+          past: [],
           ended: false,
         }
         for (const option of options ?? []) {
@@ -477,7 +492,7 @@ const functions = (giveaways: Giveaways) => {
         const fn = "$giveawayData"
         const data = view(await where(ctx, fn, id)) as Record<string, Value>
         if (!property) return data
-        if (!(property in data))
+        if (!Object.hasOwn(data, property))
           throw new DefeatError(`${fn}: unknown property ${property}, use one of ${PROPERTIES.join(", ")}`)
         return data[property] ?? null
       },

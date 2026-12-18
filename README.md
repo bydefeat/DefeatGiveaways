@@ -76,7 +76,7 @@ Arguments with `?` are optional. `messageID` is the giveaway message, returned b
 | --- | --- |
 | `$startGiveaway[channelID;duration;winners;prize;...options]` | posts a giveaway and returns its message ID. An empty `channelID` is the current channel. `duration` is like `30m`, `1d12h` (1 second to 366 days), `winners` is 1 to 50, `prize` up to 256 characters. Options: `role=ID` (entrants need the role), `age=7d` (accounts older than this), `host=ID` (shown as the host, the command's user by default). |
 | `$endGiveaway[messageID]` | ends it now and draws the winners |
-| `$rerollGiveaway[messageID;count?]` | draws `count` new winners (the giveaway's number by default) among entries that did not win the last draw, and replaces the winners |
+| `$rerollGiveaway[messageID;count?]` | replaces `count` winners (all of them by default) with new ones drawn among entries that never won this giveaway; the other winners stay |
 | `$cancelGiveaway[messageID]` | stops a running giveaway without winners and deletes it |
 | `$giveawayEntries[messageID;sep?]` | the IDs of the users who entered |
 | `$giveawayWinners[messageID;sep?]` | the IDs of the winners of the last draw |
@@ -90,13 +90,13 @@ Requirements are checked when a user enters. A user who already entered can alwa
 | Event | When | `$event` |
 | --- | --- | --- |
 | `giveawayEnd` | a giveaway ended, on time or with `$endGiveaway` | the `$giveawayData` fields, with `winners` the winners' IDs |
-| `giveawayReroll` | `$rerollGiveaway` drew new winners | the same |
+| `giveawayReroll` | `$rerollGiveaway` drew new winners | the same, with `winners` all current winners and `new_winners` the ones just drawn |
 
 The events run in the giveaway's channel, so their output is sent there.
 
 ## How it works
 
-The giveaway is stored under `giveaway:<guild>:<message>` in the client's store (per server in sandbox mode), with its end time under `giveaways:<guild>:<message>`. When the bot is ready, every running giveaway is scheduled again, and those that should have ended while it was down end at once. The button's custom ID is `defeat.giveaway`. A click is answered by updating the entries count on the button, then a private follow-up message.
+The giveaway is stored under `giveaway:<guild>:<message>` in the client's store (per server in sandbox mode), with its end time under `giveaways:<guild>:<message>`. When the bot is ready, every running giveaway is scheduled again, and those that should have ended while it was down end at once. The button's custom ID is `defeat.giveaway`. A click is acknowledged at once, then the entries count on the button is updated and a private follow-up message sent. A click that lands as the giveaway ends never leaves the button enabled.
 
 ## Development
 

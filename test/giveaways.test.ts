@@ -32,6 +32,7 @@ interface Call {
 
 const fakeDiscord = () => {
   const calls: Call[] = []
+  const gate: { hold?: Promise<unknown>; held?: boolean } = {}
   let n = 0
   const channels: Record<string, string> = { [C1]: G1, [C2]: G2 }
   const server = Bun.serve({
@@ -40,6 +41,10 @@ const fakeDiscord = () => {
       const url = new URL(req.url)
       const path = url.pathname.slice(4)
       const text = await req.text()
+      if (req.method === "PATCH" && path.endsWith("/messages/@original") && gate.hold) {
+        gate.held = true
+        await gate.hold
+      }
       calls.push({ method: req.method, path, body: text ? JSON.parse(text) : {} })
       const channel = /^\/channels\/(\d+)$/.exec(path)?.[1]
       if (channel && req.method === "GET") {
@@ -55,7 +60,7 @@ const fakeDiscord = () => {
       return Response.json({ message: "Unknown route" }, { status: 404 })
     },
   })
-  return { api: `http://localhost:${server.port}/api`, calls, stop: () => server.stop(true) }
+  return { api: `http://localhost:${server.port}/api`, calls, gate, stop: () => server.stop(true) }
 }
 
 const setup = async (
@@ -120,15 +125,13 @@ const setup = async (
       message: { id: message },
       data: { custom_id: BUTTON_ID, component_type: 2 },
     })
-    await until(() =>
-      fake.calls.some(
-        (c) => c.path.includes(token) && (c.path.startsWith("/webhooks/") || (c.body as { type?: number }).type === 4),
-      ),
-    )
+    const reply = () => fake.calls.find((c) => c.method === "POST" && c.path === `/webhooks/900/${token}`)
+    await until(reply)
     const replies = fake.calls.filter((c) => c.path.includes(token))
+    expect(replies[0]?.body).toEqual({ type: 6 })
     return {
-      text: String(((replies.at(-1)?.body.data as { content?: string }) ?? replies.at(-1)?.body)?.content),
-      update: replies.find((c) => (c.body as { type?: number }).type === 7)?.body,
+      text: String(reply()?.body.content),
+      update: replies.find((c) => c.method === "PATCH" && c.path.endsWith("/messages/@original"))?.body,
     }
   }
   const posts = () => fake.calls.filter((c) => c.method === "POST" && /^\/channels\/\d+\/messages$/.test(c.path))
@@ -224,7 +227,7 @@ describe("giveaways", () => {
     expect(leave.text).toBe("You left the giveaway.")
     expect(JSON.stringify(leave.update)).toContain('"label":"1"')
     expect(await t.exec(`$giveawayEntries[${id}]`)).toBe(`["${NEW}"]`)
-    const webhook = t.fake.calls.find((c) => c.path.startsWith("/webhooks/900/"))
+    const webhook = t.fake.calls.find((c) => c.method === "POST" && c.path.startsWith("/webhooks/900/"))
     expect(webhook?.body.flags).toBe(64)
     expect(t.errors).toEqual([])
   })
@@ -288,7 +291,7 @@ describe("giveaways", () => {
     expect(t.events[1]).toBe(`end ${empty} Mug []`)
   })
 
-  test("reroll draws new winners and runs giveawayReroll", async () => {
+  test("reroll draws new winners, never a past one, and runs giveawayReroll", async () => {
     const t = await setup()
     const id = await t.exec("$startGiveaway[;1h;1;Nitro]")
     await t.click(id, OLD)
@@ -301,9 +304,66 @@ describe("giveaways", () => {
     await until(() => t.events.length === 2)
     expect(t.events[1]).toBe(`reroll ${id} ["${other}"]`)
     expect(t.posts().at(-1)?.body.content).toBe(`🎉 New draw: congratulations <@${other}>! You won **Nitro**.`)
-    await t.exec(`$rerollGiveaway[${id};1]`)
-    expect((await t.read(id)).picked).toEqual([first])
+    await expect(t.exec(`$rerollGiveaway[${id};1]`)).rejects.toThrow(/nobody else entered/)
     await expect(t.exec(`$rerollGiveaway[${id};0]`)).rejects.toThrow(/1 to 50/)
+  })
+
+  test("reroll with a count replaces only that many winners", async () => {
+    const t = await setup()
+    const id = await t.exec("$startGiveaway[;1h;2;Nitro]")
+    const users = Array.from({ length: 4 }, (_, i) => `${BigInt(OLD) + BigInt(i)}`)
+    for (const u of users) await t.click(id, u)
+    await t.exec(`$endGiveaway[${id}]`)
+    const [keep = "", gone = ""] = (await t.read(id)).picked
+    await t.exec(`$rerollGiveaway[${id};1]`)
+    const after = (await t.read(id)).picked
+    const [, fresh = ""] = after
+    expect(after[0]).toBe(keep)
+    expect([keep, gone]).not.toContain(fresh)
+    expect(after).toHaveLength(2)
+    expect(t.posts().at(-1)?.body.content).toBe(`🎉 New draw: congratulations <@${fresh}>! You won **Nitro**.`)
+    expect(t.posts().at(-1)?.body.allowed_mentions).toEqual({ parse: [], users: [fresh] })
+    expect(t.edits(id).at(-1)?.body.embeds?.[0]?.description).toContain(`Winners: <@${keep}>, <@${fresh}>`)
+    const last = users.find((u) => ![keep, gone, fresh].includes(u)) ?? ""
+    await t.exec(`$rerollGiveaway[${id}]`)
+    expect((await t.read(id)).picked).toEqual([last])
+    await expect(t.exec(`$rerollGiveaway[${id}]`)).rejects.toThrow(/nobody else entered/)
+  })
+
+  test("a click that lands as the giveaway ends never leaves the button enabled", async () => {
+    const t = await setup({ announce: false })
+    const id = await t.exec("$startGiveaway[;1h;1;Nitro]")
+    let open = () => {}
+    t.fake.gate.hold = new Promise<void>((r) => {
+      open = r
+    })
+    const clicked = t.click(id, OLD)
+    await until(() => t.fake.gate.held)
+    await t.exec(`$endGiveaway[${id}]`)
+    open()
+    t.fake.gate.hold = undefined
+    await clicked
+    const last = t.fake.calls.filter((c) => c.method === "PATCH").at(-1)
+    expect(JSON.stringify(last?.body.components)).toContain('"disabled":true')
+    expect(last?.body.embeds?.[0]?.description).toContain(`Winners: <@${OLD}>`)
+  })
+
+  test("a store error still answers the click", async () => {
+    const base = memoryStore()
+    let fail = false
+    const store: Store = {
+      ...base,
+      set: (k, v, ttl) => {
+        if (fail && k.includes("giveaway:")) throw new Error("disk full")
+        return base.set(k, v, ttl)
+      },
+    }
+    const t = await setup({}, { store })
+    const id = await t.exec("$startGiveaway[;1h;1;Nitro]")
+    fail = true
+    expect((await t.click(id, OLD)).text).toBe("Something went wrong, try again.")
+    await until(() => t.errors.length)
+    expect(String(t.errors[0])).toContain("disk full")
   })
 
   test("cancel stops it without winners", async () => {
